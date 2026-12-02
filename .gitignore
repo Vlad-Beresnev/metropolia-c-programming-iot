@@ -8,3 +8,10 @@ MISSION.md
 NOTES.md
 RESOURCES.md
 res-exc*
+# Pico lab build output and course handouts
+build/
+ram-build/
+.cache/
+*.uf2
+lab*/*.pdf
+.DS_Store
