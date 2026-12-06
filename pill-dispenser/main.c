@@ -31,7 +31,7 @@
 #define EEPROM_TIMEOUT_US 50000
 #define EEPROM_WRITE_DELAY_MS 10
 #define STATE_ADDRESS 0x0000  // start of a 64-byte page, so one write never wraps
-#define STATE_MAGIC 0xD5
+#define STATE_MAGIC 0xD6  // changed with the record layout
 #define MIN_STEPS_PER_REVOLUTION 3000
 #define MAX_STEPS_PER_REVOLUTION 5000
 
@@ -41,6 +41,9 @@ typedef struct {
     uint8_t turning;     // 1 from just before the motor starts until it stops
     uint8_t results;     // bit n set: a pill was detected at dose n + 1
     uint16_t steps_per_revolution;
+    uint16_t opening_width;  // steps from the opening's start edge to its end edge
+    uint8_t phase;           // coil pattern the motor stopped on
+    uint8_t reserved;
     uint16_t crc;
 } dispenser_state;
 
@@ -51,6 +54,7 @@ static const bool phases[8][4] = {
 };
 static unsigned phase;
 static volatile bool pill_detected;
+static int opening_width;  // steps the sensor sees the opening, measured by calibrate()
 
 static void piezo_callback(uint gpio, uint32_t events) {
     if (gpio == PIEZO_PIN && (events & GPIO_IRQ_EDGE_FALL)) pill_detected = true;
@@ -106,6 +110,8 @@ static uint16_t state_crc(const dispenser_state *state) {
 
 static void save_state(dispenser_state *state) {
     state->magic = STATE_MAGIC;
+    state->phase = (uint8_t)phase;
+    state->reserved = 0;
     state->crc = state_crc(state);
     if (!eeprom_write(STATE_ADDRESS, (const uint8_t *)state, sizeof *state)) {
         puts("EEPROM write failed; state is not saved");
@@ -128,7 +134,10 @@ static bool load_state(dispenser_state *state) {
         && state->doses_done <= PILL_COUNT
         && state->turning <= 1
         && state->steps_per_revolution >= MIN_STEPS_PER_REVOLUTION
-        && state->steps_per_revolution <= MAX_STEPS_PER_REVOLUTION;
+        && state->steps_per_revolution <= MAX_STEPS_PER_REVOLUTION
+        && state->opening_width > 0
+        && state->opening_width < state->steps_per_revolution / COMPARTMENTS
+        && state->phase < 8;
 }
 
 static void motor_off(void) {
@@ -213,9 +222,18 @@ static int find_opening(bool *was_high, int limit) {
 static int calibrate(void) {
     bool high = gpio_get(OPTICAL_PIN);
     if (find_opening(&high, SEARCH_LIMIT) < 0) return -1;
+    // Count the steps through the opening on the way; they are part of the turn.
+    int width = 0;
+    while (!high && width < SEARCH_LIMIT) {
+        step();
+        high = gpio_get(OPTICAL_PIN);
+        ++width;
+    }
     // The second edge guarantees at least one full revolution and measures it.
-    int steps_per_revolution = find_opening(&high, SEARCH_LIMIT);
-    if (steps_per_revolution < 0) return -1;
+    int rest = find_opening(&high, SEARCH_LIMIT);
+    if (rest < 0) return -1;
+    opening_width = width;
+    int steps_per_revolution = width + rest;
     // The edge is where the opening starts, not where the compartment meets the drop tube.
     for (int i = 0; i < CALIBRATION_OFFSET_STEPS; ++i) step();
     return steps_per_revolution;
@@ -227,26 +245,50 @@ static int position_of(int steps_per_revolution, int pill) {
     return (steps_per_revolution * pill + COMPARTMENTS / 2) / COMPARTMENTS;
 }
 
-// After a restart the wheel is somewhere between compartment doses_done and the
-// next one. Turning backward passes only compartments that are already empty.
-// Then it approaches the opening edge forward, exactly like calibrate(), so the
-// same offset and the same gearbox play apply.
-static bool recover_position(int steps_per_revolution, int doses_done) {
-    int limit = position_of(steps_per_revolution, doses_done + 1)
-              + CALIBRATION_OFFSET_STEPS + BACKLASH_MARGIN;
+// Moves backward n steps and then forward again. The extra margin on the way
+// back is taken up by the gearbox play, so the wheel ends exactly n steps back
+// with the gears loaded forward, as after every normal move.
+static void step_back_exactly(int n) {
+    for (int i = 0; i < n + BACKLASH_MARGIN; ++i) step_back();
+    for (int i = 0; i < BACKLASH_MARGIN; ++i) step();
+}
+
+// Used only when a turn was cut off. The wheel stopped somewhere between
+// compartment doses_done and the next one; its exact step is unknown.
+// Reference point: the END edge of the opening, reached moving forward. From
+// a later compartment the wheel backs up only to the far end of the opening,
+// so it passes only emptied compartments and never comes near compartment 7.
+static bool recover_position(const dispenser_state *state) {
+    int width = state->opening_width;
+    int target = CALIBRATION_OFFSET_STEPS
+               + position_of(state->steps_per_revolution, state->doses_done);
+    int forward_limit = 2 * BACKLASH_MARGIN;
+    if (gpio_get(OPTICAL_PIN)) {
+        // Past the opening: back up until the sensor sees its far end.
+        int limit = CALIBRATION_OFFSET_STEPS
+                  + position_of(state->steps_per_revolution, state->doses_done + 1)
+                  - width + BACKLASH_MARGIN;
+        int moved = 0;
+        while (gpio_get(OPTICAL_PIN)) {
+            if (moved++ >= limit) return false;
+            step_back();
+        }
+    } else {
+        // Still inside the opening (a cut-off first dose): leave it forward.
+        forward_limit += width - CALIBRATION_OFFSET_STEPS;
+    }
     int moved = 0;
-    while (gpio_get(OPTICAL_PIN)) {   // back into the opening
-        if (moved++ >= limit) return false;
-        step_back();
+    while (!gpio_get(OPTICAL_PIN)) {  // forward to the end edge
+        if (moved++ >= forward_limit) return false;
+        step();
     }
-    while (!gpio_get(OPTICAL_PIN)) {  // back just past its start edge
-        if (moved++ >= limit) return false;
-        step_back();
+    // The wheel is now exactly `width` steps past the start edge.
+    int remaining = target - width;
+    if (remaining >= 0) {
+        for (int i = 0; i < remaining; ++i) step();
+    } else {
+        step_back_exactly(-remaining);  // only before the first dose
     }
-    bool high = true;
-    if (find_opening(&high, 2 * BACKLASH_MARGIN) < 0) return false;
-    for (int i = 0; i < CALIBRATION_OFFSET_STEPS; ++i) step();
-    for (int i = 0; i < position_of(steps_per_revolution, doses_done); ++i) step();
     return true;
 }
 
@@ -331,6 +373,7 @@ int main(void) {
     dispenser_state state;
     bool resume = false;
     if (load_state(&state)) {
+        phase = state.phase;  // the next step continues from the coil the motor rests on
         if (state.turning) report("POWER OFF DURING TURN %d", state.doses_done + 1);
         resume = state.doses_done < PILL_COUNT;
     }
@@ -338,19 +381,25 @@ int main(void) {
         bool wait_first = false;
         if (resume) {
             resume = false;
-            printf("Restoring: %d of %d doses done. Turning back to the opening.\n",
-                   state.doses_done, PILL_COUNT);
-            bool found = recover_position(state.steps_per_revolution, state.doses_done);
-            motor_off();
-            if (!found) {
-                report("RECOVERY FAILED");
-                puts("Calibration turns the wheel a full turn: empty the wheel first.");
-                continue;
-            }
             bool interrupted = state.turning;
-            state.turning = 0;
-            save_state(&state);
-            report("RECOVERED %d OF %d", state.doses_done, PILL_COUNT);
+            if (interrupted) {
+                printf("Restoring: %d of %d doses done. Finding the opening.\n",
+                       state.doses_done, PILL_COUNT);
+                bool found = recover_position(&state);
+                motor_off();
+                if (!found) {
+                    report("RECOVERY FAILED");
+                    puts("Calibration turns the wheel a full turn: empty the wheel first.");
+                    continue;
+                }
+                state.turning = 0;
+                save_state(&state);
+                report("RECOVERED %d OF %d", state.doses_done, PILL_COUNT);
+            } else {
+                // The wheel did not move since the state was saved, and the
+                // gearbox holds it without power: no movement needed.
+                report("RESUMED %d OF %d", state.doses_done, PILL_COUNT);
+            }
             if (state.doses_done == 0 && !interrupted) {
                 puts("Press SW1 to start.");
                 wait_for_press(START_BUTTON, false);
@@ -369,9 +418,11 @@ int main(void) {
                 puts("Calibration failed: optical opening not found. Check sensor, then press SW0 to retry.");
                 continue;
             }
-            state = (dispenser_state){.steps_per_revolution = (uint16_t)steps_per_revolution};
+            state = (dispenser_state){.steps_per_revolution = (uint16_t)steps_per_revolution,
+                                      .opening_width = (uint16_t)opening_width};
             save_state(&state);
             report("CALIBRATED %d", steps_per_revolution);
+            printf("Opening width: %d steps\n", opening_width);
             puts("Press SW1 to start.");
             wait_for_press(START_BUTTON, false);
         }

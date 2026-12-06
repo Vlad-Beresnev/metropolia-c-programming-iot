@@ -6,12 +6,14 @@
 #undef main
 
 #define REVOLUTION 4097
-#define OPENING_WIDTH 60
+#define OPENING_WIDTH 304  // as measured on the real wheel
+#define PLAY 20            // gearbox play in motor steps
 
 static int64_t clock_us;
 static int min_position, max_position;
 static int motor_steps;      // every step, either direction
 static int position;         // wheel position in steps, signed
+static int motor;            // motor shaft position; the wheel lags by up to PLAY
 static unsigned last_phase;
 static bool missing_opening;
 static bool irq_enabled;
@@ -57,8 +59,10 @@ void sleep_ms(uint32_t ms) {
     clock_us += (int64_t)ms * 1000;
     if (ms == STEP_DELAY_MS) {
         ++motor_steps;
-        position += phase == (last_phase + 1) % 8 ? 1 : -1;
+        motor += phase == (last_phase + 1) % 8 ? 1 : -1;
         last_phase = phase;
+        if (motor > position + PLAY) position = motor - PLAY;  // pushing forward
+        if (motor < position) position = motor;                // pushing backward
         if (position < min_position) min_position = position;
         if (position > max_position) max_position = position;
     }
@@ -68,18 +72,29 @@ absolute_time_t get_absolute_time(void) {return clock_us;}
 bool time_reached(absolute_time_t t) {return clock_us >= t;}
 int64_t absolute_time_diff_us(absolute_time_t a, absolute_time_t b) {return b-a;}
 
+// Puts the wheel at p with the gears loaded forward, as after any forward move.
+static void place(int p) {position = p; motor = p + PLAY;}
+
 // Interrupted turn: restart somewhere inside the move toward dose doses_done + 1.
 static void check_recovery(int doses_done, int partial_steps) {
     int calibrated = REVOLUTION + CALIBRATION_OFFSET_STEPS;  // where calibrate() left the wheel
-    position = calibrated + position_of(REVOLUTION, doses_done) + partial_steps;
-    int start = position;
+    int start = calibrated + position_of(REVOLUTION, doses_done) + partial_steps;
+    place(start);
     min_position = max_position = position;
-    assert(recover_position(REVOLUTION, doses_done));
+    dispenser_state state = {.doses_done = (uint8_t)doses_done, .turning = 1,
+                             .steps_per_revolution = REVOLUTION,
+                             .opening_width = OPENING_WIDTH};
+    assert(recover_position(&state));
     assert(position == calibrated + position_of(REVOLUTION, doses_done));
-    // Never forward over the full compartments, never back past the middle of
-    // the border to compartment 7 (which is half a compartment behind).
-    assert(max_position <= start);
-    assert(min_position >= calibrated - position_of(REVOLUTION, 1) / 2);
+    assert(motor == position + PLAY);  // gears loaded forward, like after calibration
+    // Never closer to compartment 7 than BACKLASH_MARGIN behind the calibration stop.
+    assert(min_position >= calibrated - BACKLASH_MARGIN);
+    if (doses_done > 0) {
+        assert(max_position <= start);  // never forward over the full compartments
+    } else {
+        // Before dose 1 only compartment 1, the dose being given, comes close.
+        assert(max_position <= REVOLUTION + OPENING_WIDTH || max_position == start);
+    }
 }
 
 int main(void) {
@@ -87,9 +102,10 @@ int main(void) {
     assert(bank_irq_enabled); // without it the piezo callback never runs
 
     // Calibration
-    position = 100;
+    place(100);
     int measured = calibrate();
     assert(measured == REVOLUTION);
+    assert(opening_width == OPENING_WIDTH);
     assert(position % REVOLUTION == CALIBRATION_OFFSET_STEPS);
     missing_opening = true;
     int before = motor_steps;
@@ -118,7 +134,8 @@ int main(void) {
     memset(eeprom, 0xff, sizeof eeprom);
     assert(!load_state(&state));
     state = (dispenser_state){.doses_done = 3, .turning = 1, .results = 0x05,
-                              .steps_per_revolution = REVOLUTION};
+                              .steps_per_revolution = REVOLUTION,
+                              .opening_width = OPENING_WIDTH};
     save_state(&state);
     dispenser_state loaded;
     assert(load_state(&loaded));
@@ -134,24 +151,40 @@ int main(void) {
     eeprom_missing = false;
 
     // Recovery returns to the exact position and never passes full compartments
+    check_recovery(0, OPENING_WIDTH - CALIBRATION_OFFSET_STEPS - 1);  // first dose, still in the opening
+    check_recovery(0, OPENING_WIDTH - CALIBRATION_OFFSET_STEPS);      // first dose, just out of it
     for (int done = 0; done < PILL_COUNT; ++done) {
         check_recovery(done, 0);                                   // stopped normally
         check_recovery(done, 1);                                   // cut off at once
         check_recovery(done, position_of(REVOLUTION, 1) / 2);      // cut off half way
         check_recovery(done, position_of(REVOLUTION, 1) - 1);      // cut off at the end
     }
-    // Without a visible opening, recovery gives up within the empty compartments
+    // Without a visible opening, recovery gives up after a bounded move
     missing_opening = true;
-    position = REVOLUTION + CALIBRATION_OFFSET_STEPS + position_of(REVOLUTION, 3) + 200;
-    int start_position = position;
-    assert(!recover_position(REVOLUTION, 3));
-    int backed = start_position - position;
-    assert(backed <= position_of(REVOLUTION, 4) + CALIBRATION_OFFSET_STEPS + BACKLASH_MARGIN);
+    int start_position = REVOLUTION + CALIBRATION_OFFSET_STEPS + position_of(REVOLUTION, 3) + 200;
+    place(start_position);
+    min_position = position;
+    dispenser_state lost = {.doses_done = 3, .turning = 1, .steps_per_revolution = REVOLUTION,
+                            .opening_width = OPENING_WIDTH};
+    assert(!recover_position(&lost));
+    // A broken sensor gives no position, so the only promise is a bounded move.
+    int limit = CALIBRATION_OFFSET_STEPS + position_of(REVOLUTION, 4) - OPENING_WIDTH + BACKLASH_MARGIN;
+    assert(start_position - min_position <= limit);
     missing_opening = false;
 
+    // The record keeps the coil pattern the motor stopped on
+    phase = 5;
+    save_state(&state);
+    assert(load_state(&loaded) && loaded.phase == 5);
+    // A width that does not fit in a compartment is rejected
+    state.opening_width = REVOLUTION / COMPARTMENTS;
+    save_state(&state);
+    assert(!load_state(&loaded));
+    phase = last_phase;
+
     // A full cycle writes the state: turning is set only while the motor moves
-    position = REVOLUTION + CALIBRATION_OFFSET_STEPS;
-    state = (dispenser_state){.steps_per_revolution = REVOLUTION};
+    place(REVOLUTION + CALIBRATION_OFFSET_STEPS);
+    state = (dispenser_state){.steps_per_revolution = REVOLUTION, .opening_width = OPENING_WIDTH};
     save_state(&state);
     run_doses(&state, false);
     assert(load_state(&loaded));
