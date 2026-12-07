@@ -18,6 +18,9 @@ void gpio_set_irq_enabled_with_callback(uint, uint32_t, bool, void (*)(uint, uin
 void gpio_set_irq_enabled(uint, uint32_t, bool);
 void gpio_acknowledge_irq(uint, uint32_t);
 void sleep_ms(uint32_t);
+void sleep_us(uint64_t);
+void tight_loop_contents(void);
+absolute_time_t delayed_by_us(absolute_time_t, uint64_t);
 absolute_time_t make_timeout_time_ms(uint32_t);
 absolute_time_t get_absolute_time(void);
 bool time_reached(absolute_time_t);

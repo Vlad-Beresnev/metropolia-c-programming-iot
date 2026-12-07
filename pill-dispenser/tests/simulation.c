@@ -22,6 +22,11 @@ static bool bank_irq_enabled;
 static uint8_t eeprom[32768];
 static uint16_t eeprom_pointer;
 static bool eeprom_missing;
+static unsigned music_coil_writes;
+static bool coil_state[4];
+static bool trace_music;
+static int64_t music_steps_at[20];
+static unsigned music_steps_recorded;
 
 void stdio_init_all(void) {}
 void gpio_init(uint p) {(void)p;}
@@ -29,7 +34,15 @@ void gpio_set_dir(uint p, bool d) {(void)p; (void)d;}
 void gpio_pull_up(uint p) {(void)p;}
 void gpio_set_function(uint p, uint f) {(void)p; (void)f;}
 uint i2c_init(i2c_inst_t *i, uint baud) {(void)i; return baud;}
-void gpio_put(uint p, bool value) {if (p == STATUS_LED && !value) ++off_count;}
+void gpio_put(uint p, bool value) {
+    if (p == STATUS_LED && !value) ++off_count;
+    for (unsigned i = 0; i < 4; ++i) if (p == motor_pins[i]) {
+        if (trace_music && i == 0 && music_steps_recorded < 20)
+            music_steps_at[music_steps_recorded++] = clock_us;
+        coil_state[i] = value;
+        ++music_coil_writes;
+    }
+}
 // The opening covers OPENING_WIDTH steps starting at position 0 of every turn.
 bool gpio_get(uint p) {
     if (p == OPTICAL_PIN && !missing_opening) {
@@ -68,6 +81,9 @@ void sleep_ms(uint32_t ms) {
     }
 }
 absolute_time_t make_timeout_time_ms(uint32_t ms) {return clock_us + (int64_t)ms * 1000;}
+void sleep_us(uint64_t us) {clock_us += (int64_t)us;}
+void tight_loop_contents(void) {++clock_us;}
+absolute_time_t delayed_by_us(absolute_time_t t, uint64_t us) {return t + (int64_t)us;}
 absolute_time_t get_absolute_time(void) {return clock_us;}
 bool time_reached(absolute_time_t t) {return clock_us >= t;}
 int64_t absolute_time_diff_us(absolute_time_t a, absolute_time_t b) {return b-a;}
@@ -101,6 +117,16 @@ int main(void) {
     setup();
     assert(bank_irq_enabled); // without it the piezo callback never runs
 
+    // Only the two lowest Fur Elise pitches move up an octave; rests,
+    // other pitches, and the complete Turkish March remain unchanged.
+    for (unsigned i = 0; i < sizeof elise_notes / sizeof *elise_notes; ++i) {
+        unsigned delay = elise_notes[i].delay_us;
+        unsigned expected = delay == 478 || delay == 568 ? (delay + 1) / 2 : delay;
+        assert(music_delay(0, delay) == expected);
+    }
+    for (unsigned i = 0; i < sizeof mozart_notes / sizeof *mozart_notes; ++i)
+        assert(music_delay(1, mozart_notes[i].delay_us) == mozart_notes[i].delay_us);
+
     // Calibration
     place(100);
     int measured = calibrate();
@@ -125,9 +151,25 @@ int main(void) {
     assert(pill_detected);
     off_count = 0;
     int64_t start = clock_us;
-    wait_until_next(make_timeout_time_ms(INTERVAL_MS), true);
+    unsigned saved_phase = phase;
+    music_coil_writes = 0;
+    trace_music = true;
+    music_steps_recorded = 0;
+    wait_until_next(make_timeout_time_ms(INTERVAL_MS), true, 0);
+    trace_music = false;
+    assert(music_steps_recorded == 20);
+    for (unsigned i = 1; i < 20; ++i) assert(music_steps_at[i] - music_steps_at[i - 1] == elise_notes[0].delay_us);
     assert(clock_us - start == 30000000);
     assert(off_count == 5);
+    assert(phase == saved_phase);
+    assert(music_coil_writes > 100);
+    for (unsigned i = 0; i < 4; ++i) assert(!coil_state[i]);
+    start = clock_us;
+    music_coil_writes = 0;
+    wait_until_next(make_timeout_time_ms(INTERVAL_MS), false, 1);
+    assert(clock_us - start == 30000000 && phase == saved_phase);
+    assert(music_coil_writes > 100);
+    for (unsigned i = 0; i < 4; ++i) assert(!coil_state[i]);
 
     // EEPROM: blank memory is not a state, a saved state reads back, damage is caught
     dispenser_state state;

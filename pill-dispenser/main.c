@@ -7,6 +7,9 @@
 #include "pico/stdlib.h"
 #include "hardware/i2c.h"
 
+typedef struct { uint16_t delay_us; uint32_t duration_us; } Note;
+#include "songs.h"
+
 #define OPTICAL_PIN 28
 #define PIEZO_PIN 27
 #define CALIBRATE_BUTTON 9  // SW0
@@ -292,7 +295,22 @@ static bool recover_position(const dispenser_state *state) {
     return true;
 }
 
-static void wait_until_next(absolute_time_t deadline, bool missed) {
+// Raise only the two lowest pitches of Fur Elise by one octave.
+static unsigned music_delay(unsigned song_number, unsigned delay_us) {
+    if (song_number % 2 == 0 && (delay_us == 478 || delay_us == 568))
+        return (delay_us + 1) / 2;
+    return delay_us;
+}
+
+static void wait_until_next(absolute_time_t deadline, bool missed, unsigned song_number) {
+    const Note *notes = song_number % 2 ? mozart_notes : elise_notes;
+    unsigned count = song_number % 2 ? sizeof mozart_notes / sizeof *mozart_notes :
+                                      sizeof elise_notes / sizeof *elise_notes;
+    unsigned note = 0, music_phase = phase;
+    absolute_time_t note_start = get_absolute_time();
+    absolute_time_t next_step = note_start;
+    bool coils_on = false;
+    printf("Waiting music: %s\n", song_number % 2 ? "Turkish March" : "Fur Elise");
     unsigned blink_changes = 0;
     bool led = true;
     absolute_time_t next_blink = get_absolute_time();
@@ -311,8 +329,30 @@ static void wait_until_next(absolute_time_t deadline, bool missed) {
             fflush(stdout);
             last_seconds = seconds;
         }
-        sleep_ms(10);
+        absolute_time_t now = get_absolute_time();
+        while (note < count && absolute_time_diff_us(note_start, now) >= notes[note].duration_us) {
+            if (coils_on) {
+                motor_off();
+                coils_on = false;
+            }
+            note_start = delayed_by_us(note_start, notes[note].duration_us);
+            ++note;
+            next_step = now;
+        }
+        if (note < count && notes[note].delay_us) {
+            if (time_reached(next_step)) {
+                music_phase = (music_phase + 1) % 8;
+                for (unsigned i = 0; i < 4; ++i) gpio_put(motor_pins[i], phases[music_phase][i]);
+                coils_on = true;
+                next_step = delayed_by_us(now, music_delay(song_number, notes[note].delay_us));
+            }
+        } else if (coils_on) {
+            motor_off();
+            coils_on = false;
+        }
+        tight_loop_contents();
     }
+    motor_off();
     gpio_put(STATUS_LED, true);
     puts("\rNext pill in  0 seconds   ");
 }
@@ -331,7 +371,7 @@ static void run_doses(dispenser_state *state, bool wait_first) {
     bool missed = false;
     absolute_time_t deadline = make_timeout_time_ms(INTERVAL_MS);
     while (state->doses_done < PILL_COUNT) {
-        if (wait_first) wait_until_next(deadline, missed);
+        if (wait_first) wait_until_next(deadline, missed, state->doses_done ? state->doses_done - 1 : 0);
         wait_first = true;
         int pill = state->doses_done + 1;
         printf("Dispensing %d of %d\n", pill, PILL_COUNT);
