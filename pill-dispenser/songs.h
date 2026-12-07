@@ -1,4 +1,4 @@
-// Generated from public-domain Mutopia MIDI. See scores/SOURCES.md.
+// Generated from public-domain Mutopia MIDI. See ../stepper-synthesizer/scores/SOURCES.md.
 static const Note elise_notes[] = {
     {190, 208333}, {201, 208333}, {190, 208333}, {201, 208333},
     {190, 208333}, {253, 208333}, {213, 208333}, {239, 208333},

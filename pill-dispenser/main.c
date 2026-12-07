@@ -25,6 +25,14 @@ typedef struct { uint16_t delay_us; uint32_t duration_us; } Note;
 #define PILL_COUNT 7
 #define INTERVAL_MS 30000
 #define FALL_WAIT_MS 1000
+#define BUTTON_POLL_MS 10
+#define DEBOUNCE_MS 30
+#define WAIT_BLINK_MS 500     // LED blink while waiting for SW0
+#define MISSED_BLINK_MS 200   // LED blink after a dose with no pill
+// The two lowest Fur Elise pitches (step delays in microseconds). On this
+// mechanism they turned the wheel, so they are played one octave higher.
+#define ELISE_LOWEST_DELAY_US 568
+#define ELISE_SECOND_LOWEST_DELAY_US 478
 
 #define I2C_PORT i2c0
 #define I2C_SDA_PIN 16
@@ -33,6 +41,7 @@ typedef struct { uint16_t delay_us; uint32_t duration_us; } Note;
 #define EEPROM_ADDRESS 0x50
 #define EEPROM_TIMEOUT_US 50000
 #define EEPROM_WRITE_DELAY_MS 10
+#define SAVE_ATTEMPTS 3
 #define STATE_ADDRESS 0x0000  // start of a 64-byte page, so one write never wraps
 #define STATE_MAGIC 0xD6  // changed with the record layout
 #define MIN_STEPS_PER_REVOLUTION 3000
@@ -111,14 +120,17 @@ static uint16_t state_crc(const dispenser_state *state) {
     return crc16((const uint8_t *)state, offsetof(dispenser_state, crc));
 }
 
-static void save_state(dispenser_state *state) {
+// Retries a failed write. Returns false if the state could not be stored.
+static bool save_state(dispenser_state *state) {
     state->magic = STATE_MAGIC;
     state->phase = (uint8_t)phase;
     state->reserved = 0;
     state->crc = state_crc(state);
-    if (!eeprom_write(STATE_ADDRESS, (const uint8_t *)state, sizeof *state)) {
-        puts("EEPROM write failed; state is not saved");
+    for (int attempt = 0; attempt < SAVE_ATTEMPTS; ++attempt) {
+        if (eeprom_write(STATE_ADDRESS, (const uint8_t *)state, sizeof *state)) return true;
     }
+    puts("EEPROM write failed; state is not saved");
+    return false;
 }
 
 // A new calibration makes the stored position meaningless, so drop it first.
@@ -189,24 +201,24 @@ static void setup(void) {
 
 static void wait_for_press(uint pin, bool blink) {
     bool led = true;
-    while (!gpio_get(pin)) sleep_ms(10); // Require a fresh press.
+    while (!gpio_get(pin)) sleep_ms(BUTTON_POLL_MS); // Require a fresh press.
     gpio_put(STATUS_LED, led);
-    absolute_time_t next_blink = make_timeout_time_ms(500);
+    absolute_time_t next_blink = make_timeout_time_ms(WAIT_BLINK_MS);
     while (true) {
         if (!gpio_get(pin)) {
-            sleep_ms(30);
+            sleep_ms(DEBOUNCE_MS);
             if (!gpio_get(pin)) {
-                while (!gpio_get(pin)) sleep_ms(10);
-                sleep_ms(30);
+                while (!gpio_get(pin)) sleep_ms(BUTTON_POLL_MS);
+                sleep_ms(DEBOUNCE_MS);
                 return;
             }
         }
         if (blink && time_reached(next_blink)) {
             led = !led;
             gpio_put(STATUS_LED, led);
-            next_blink = make_timeout_time_ms(500);
+            next_blink = make_timeout_time_ms(WAIT_BLINK_MS);
         }
-        sleep_ms(10);
+        sleep_ms(BUTTON_POLL_MS);
     }
 }
 
@@ -295,9 +307,10 @@ static bool recover_position(const dispenser_state *state) {
     return true;
 }
 
-// Raise only the two lowest pitches of Fur Elise by one octave.
+// Raise only the two lowest pitches of Fur Elise by one octave (half the delay).
 static unsigned music_delay(unsigned song_number, unsigned delay_us) {
-    if (song_number % 2 == 0 && (delay_us == 478 || delay_us == 568))
+    if (song_number % 2 == 0
+        && (delay_us == ELISE_SECOND_LOWEST_DELAY_US || delay_us == ELISE_LOWEST_DELAY_US))
         return (delay_us + 1) / 2;
     return delay_us;
 }
@@ -320,7 +333,7 @@ static void wait_until_next(absolute_time_t deadline, bool missed, unsigned song
             led = !led;
             gpio_put(STATUS_LED, led);
             ++blink_changes;
-            next_blink = make_timeout_time_ms(200);
+            next_blink = make_timeout_time_ms(MISSED_BLINK_MS);
         }
         int64_t remaining = absolute_time_diff_us(get_absolute_time(), deadline);
         int seconds = (int)((remaining + 999999) / 1000000);
@@ -377,7 +390,9 @@ static void run_doses(dispenser_state *state, bool wait_first) {
         printf("Dispensing %d of %d\n", pill, PILL_COUNT);
 
         state->turning = 1;
-        save_state(state);  // must be stored before the motor moves
+        // Must be stored before the motor moves. If the EEPROM fails, the dose is
+        // still given on time; only power-cut recovery for this turn is lost.
+        if (!save_state(state)) report("EEPROM ERROR");
         dispense(position_of(state->steps_per_revolution, pill)
                - position_of(state->steps_per_revolution, pill - 1));
         deadline = make_timeout_time_ms(INTERVAL_MS);
@@ -399,8 +414,8 @@ static void run_doses(dispenser_state *state, bool wait_first) {
     if (missed) {
         // The last failed dose also receives five blinks.
         for (int i = 0; i < 5; ++i) {
-            gpio_put(STATUS_LED, false); sleep_ms(200);
-            gpio_put(STATUS_LED, true); sleep_ms(200);
+            gpio_put(STATUS_LED, false); sleep_ms(MISSED_BLINK_MS);
+            gpio_put(STATUS_LED, true); sleep_ms(MISSED_BLINK_MS);
         }
     }
     report("EMPTY");

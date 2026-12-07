@@ -22,6 +22,7 @@ static bool bank_irq_enabled;
 static uint8_t eeprom[32768];
 static uint16_t eeprom_pointer;
 static bool eeprom_missing;
+static unsigned eeprom_write_attempts;
 static unsigned music_coil_writes;
 static bool coil_state[4];
 static bool trace_music;
@@ -57,6 +58,7 @@ void irq_set_enabled(uint n, bool on) {if (n == IO_IRQ_BANK0) bank_irq_enabled =
 void gpio_acknowledge_irq(uint p, uint32_t e) {(void)p;(void)e;}
 int i2c_write_timeout_us(i2c_inst_t *i, uint8_t a, const uint8_t *src, size_t len, bool nostop, uint t) {
     (void)i; (void)a; (void)t;
+    if (!nostop) ++eeprom_write_attempts;
     if (eeprom_missing) return -1;
     eeprom_pointer = (uint16_t)(src[0] << 8 | src[1]);
     if (!nostop) memcpy(eeprom + eeprom_pointer, src + 2, len - 2);
@@ -121,7 +123,8 @@ int main(void) {
     // other pitches, and the complete Turkish March remain unchanged.
     for (unsigned i = 0; i < sizeof elise_notes / sizeof *elise_notes; ++i) {
         unsigned delay = elise_notes[i].delay_us;
-        unsigned expected = delay == 478 || delay == 568 ? (delay + 1) / 2 : delay;
+        unsigned expected = delay == ELISE_SECOND_LOWEST_DELAY_US || delay == ELISE_LOWEST_DELAY_US
+                            ? (delay + 1) / 2 : delay;
         assert(music_delay(0, delay) == expected);
     }
     for (unsigned i = 0; i < sizeof mozart_notes / sizeof *mozart_notes; ++i)
@@ -190,6 +193,10 @@ int main(void) {
     assert(!load_state(&loaded));
     eeprom_missing = true;
     assert(!load_state(&loaded));
+    // A failed write is retried, then reported as not saved
+    eeprom_write_attempts = 0;
+    assert(!save_state(&state));
+    assert(eeprom_write_attempts == SAVE_ATTEMPTS);
     eeprom_missing = false;
 
     // Recovery returns to the exact position and never passes full compartments
@@ -231,6 +238,15 @@ int main(void) {
     run_doses(&state, false);
     assert(load_state(&loaded));
     assert(loaded.doses_done == PILL_COUNT && loaded.turning == 0);
+    assert(position == REVOLUTION + CALIBRATION_OFFSET_STEPS + position_of(REVOLUTION, 7));
+
+    // A broken EEPROM does not stop the last dose from being given on time
+    place(REVOLUTION + CALIBRATION_OFFSET_STEPS + position_of(REVOLUTION, 6));
+    state.doses_done = 6;
+    eeprom_missing = true;
+    run_doses(&state, false);
+    eeprom_missing = false;
+    assert(state.doses_done == PILL_COUNT);
     assert(position == REVOLUTION + CALIBRATION_OFFSET_STEPS + position_of(REVOLUTION, 7));
 
     puts("Simulation passed: calibration, seven positions, piezo, countdown, EEPROM state, recovery.");
